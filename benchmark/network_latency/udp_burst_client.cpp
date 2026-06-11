@@ -1,17 +1,49 @@
+#include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
+
+using Clock = std::chrono::steady_clock;
+
+struct Message {
+    std::uint64_t seq;
+    char padding[56];
+};
+
+static_assert(sizeof(Message) == 64);
+
+std::uint64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now().time_since_epoch()
+    ).count();
+}
 
 int main() {
     constexpr int PORT = 9000;
+    constexpr std::size_t TOTAL_MESSAGES = 100'000;
+    constexpr std::size_t BURST_SIZE = 32;
 
     int sockfd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sockfd < 0) {
         std::cerr << "socket failed: " << std::strerror(errno) << "\n";
+        return 1;
+    }
+
+    timeval timeout{};
+    timeout.tv_sec = 2;
+    timeout.tv_usec = 0;
+
+    if (::setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
+        std::cerr << "setsockopt SO_RCVTIMEO failed: " << std::strerror(errno) << "\n";
+        ::close(sockfd);
         return 1;
     }
 
@@ -25,42 +57,111 @@ int main() {
         return 1;
     }
 
-    const char* message = "hello udp";
+    std::vector<std::uint64_t> send_times(TOTAL_MESSAGES, 0);
+    std::vector<std::uint64_t> latencies_ns;
+    latencies_ns.reserve(TOTAL_MESSAGES);
 
-    ssize_t sent = ::sendto(
-        sockfd,
-        message,
-        std::strlen(message),
-        0,
-        reinterpret_cast<sockaddr*>(&server_addr),
-        sizeof(server_addr)
-    );
+    Message msg{};
+    Message recv_msg{};
 
-    if (sent < 0) {
-        std::cerr << "sendto failed: " << std::strerror(errno) << "\n";
-        ::close(sockfd);
-        return 1;
+    std::size_t sent_count = 0;
+
+    while (sent_count < TOTAL_MESSAGES) {
+        std::size_t batch_end = std::min(sent_count + BURST_SIZE, TOTAL_MESSAGES);
+
+        for (; sent_count < batch_end; ++sent_count) {
+            msg.seq = sent_count;
+            send_times[msg.seq] = now_ns();
+
+            ssize_t sent = ::sendto(
+                sockfd,
+                &msg,
+                sizeof(msg),
+                0,
+                reinterpret_cast<sockaddr*>(&server_addr),
+                sizeof(server_addr)
+            );
+
+            if (sent < 0) {
+                std::cerr << "sendto failed at seq " << msg.seq
+                          << ": " << std::strerror(errno) << "\n";
+            }
+        }
+
+        for (std::size_t i = 0; i < BURST_SIZE && latencies_ns.size() < sent_count; ++i) {
+            ssize_t n = ::recvfrom(
+                sockfd,
+                &recv_msg,
+                sizeof(recv_msg),
+                0,
+                nullptr,
+                nullptr
+            );
+
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+
+                std::cerr << "recvfrom failed: " << std::strerror(errno) << "\n";
+                break;
+            }
+
+            if (n == static_cast<ssize_t>(sizeof(Message)) &&
+                recv_msg.seq < TOTAL_MESSAGES &&
+                send_times[recv_msg.seq] != 0) {
+                    std::uint64_t recv_time = now_ns();
+                    latencies_ns.push_back(recv_time - send_times[recv_msg.seq]);
+                }
+        }
     }
 
-    char buffer[2048];
+    while (latencies_ns.size() < TOTAL_MESSAGES) {
+        ssize_t n = ::recvfrom(
+            sockfd,
+            &recv_msg,
+            sizeof(recv_msg),
+            0,
+            nullptr,
+            nullptr
+        );
 
-    ssize_t n = ::recvfrom(
-        sockfd,
-        buffer,
-        sizeof(buffer) - 1,
-        0,
-        nullptr,
-        nullptr
-    );
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
 
-    if (n < 0) {
-        std::cerr << "recvfrom failed: " << std::strerror(errno) << "\n";
-        ::close(sockfd);
-        return 1;
+            std::cerr << "recvfrom failed during drain: " << std::strerror(errno) << "\n";
+            break;
+        }
+
+        if (n == static_cast<ssize_t>(sizeof(Message)) &&
+            recv_msg.seq < TOTAL_MESSAGES &&
+            send_times[recv_msg.seq] != 0) {
+                std::uint64_t recv_time = now_ns();
+                latencies_ns.push_back(recv_time - send_times[recv_msg.seq]);
+            }
     }
 
-    buffer[n] = '\0';
-    std::cout << "received echo: " << buffer << "\n";
+    std::sort(latencies_ns.begin(), latencies_ns.end());
+
+    std::size_t received = latencies_ns.size();
+    std::size_t lost = TOTAL_MESSAGES - received;
+
+    auto percentile = [&](double p) -> std::uint64_t {
+        if (latencies_ns.empty()) {
+            return 0;
+        }
+
+        std::size_t idx = static_cast<std::size_t>(p * (latencies_ns.size() - 1));
+        return latencies_ns[idx];
+    };
+
+    std::cout << "Total sent: " << TOTAL_MESSAGES << "\n";
+    std::cout << "Received:   " << received << "\n";
+    std::cout << "Lost:       " << lost << "\n";
+    std::cout << "p50 RTT:    " << percentile(0.50) << " ns\n";
+    std::cout << "p99 RTT:    " << percentile(0.99) << " ns\n";
 
     ::close(sockfd);
     return 0;
