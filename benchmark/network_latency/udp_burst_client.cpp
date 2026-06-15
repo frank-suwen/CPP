@@ -29,7 +29,7 @@ std::uint64_t now_ns() {
 int main() {
     constexpr int PORT = 9000;
     constexpr std::size_t TOTAL_MESSAGES = 100'000;
-    constexpr std::size_t BURST_SIZE = 32;
+    constexpr std::size_t BURST_SIZE = 128;
 
     int sockfd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sockfd < 0) {
