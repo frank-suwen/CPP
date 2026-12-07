@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <arpa/inet.h>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -39,10 +38,9 @@ int main() {
 
     timeval timeout{};
     timeout.tv_sec = 2;
-    timeout.tv_usec = 0;
 
     if (::setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
-        std::cerr << "setsockopt SO_RCVTIMEO failed: " << std::strerror(errno) << "\n";
+        std::cerr << "setsockopt failed: " << std::strerror(errno) << "\n";
         ::close(sockfd);
         return 1;
     }
@@ -61,10 +59,15 @@ int main() {
     std::vector<std::uint64_t> latencies_ns;
     latencies_ns.reserve(TOTAL_MESSAGES);
 
+    std::vector<std::uint8_t> seen(TOTAL_MESSAGES, 0);
+    std::size_t duplicate_count = 0;
+
     Message msg{};
     Message recv_msg{};
 
     std::size_t sent_count = 0;
+
+    auto benchmark_start = Clock::now();
 
     while (sent_count < TOTAL_MESSAGES) {
         std::size_t batch_end = std::min(sent_count + BURST_SIZE, TOTAL_MESSAGES);
@@ -110,9 +113,18 @@ int main() {
             if (n == static_cast<ssize_t>(sizeof(Message)) &&
                 recv_msg.seq < TOTAL_MESSAGES &&
                 send_times[recv_msg.seq] != 0) {
-                    std::uint64_t recv_time = now_ns();
-                    latencies_ns.push_back(recv_time - send_times[recv_msg.seq]);
+                
+                std::uint64_t recv_time = now_ns();
+                std::size_t seq = static_cast<std::size_t>(recv_msg.seq);
+
+                if (seen[seq] == 0) {
+                    seen[seq] = 1;
+
+                    latencies_ns.push_back(recv_time - send_times[seq]);
+                } else {
+                    ++duplicate_count;
                 }
+            }
         }
     }
 
@@ -138,10 +150,23 @@ int main() {
         if (n == static_cast<ssize_t>(sizeof(Message)) &&
             recv_msg.seq < TOTAL_MESSAGES &&
             send_times[recv_msg.seq] != 0) {
-                std::uint64_t recv_time = now_ns();
-                latencies_ns.push_back(recv_time - send_times[recv_msg.seq]);
+
+            std::uint64_t recv_time = now_ns();
+            std::size_t seq = static_cast<std::size_t>(recv_msg.seq);
+
+            if (seen[seq] == 0) {
+                seen[seq] = 1;
+
+                latencies_ns.push_back(recv_time - send_times[seq]);
+            } else {
+                ++duplicate_count;
             }
+        }
     }
+
+    auto benchmark_end = Clock::now();
+
+    double elapsed_seconds = std::chrono::duration<double>(benchmark_end - benchmark_start).count();
 
     std::sort(latencies_ns.begin(), latencies_ns.end());
 
@@ -153,15 +178,23 @@ int main() {
             return 0;
         }
 
-        std::size_t idx = static_cast<std::size_t>(p * (latencies_ns.size() - 1));
+        std::size_t idx = static_cast<std::size_t>(
+            p * (latencies_ns.size() - 1)
+        );
+        
         return latencies_ns[idx];
     };
 
-    std::cout << "Total sent: " << TOTAL_MESSAGES << "\n";
-    std::cout << "Received:   " << received << "\n";
-    std::cout << "Lost:       " << lost << "\n";
-    std::cout << "p50 RTT:    " << percentile(0.50) << " ns\n";
-    std::cout << "p99 RTT:    " << percentile(0.99) << " ns\n";
+    double echo_rate = static_cast<double>(latencies_ns.size()) / elapsed_seconds;
+
+    std::cout << "Total attempted: " << TOTAL_MESSAGES << "\n";
+    std::cout << "Unique echos:    " << received << "\n";
+    std::cout << "Missing echos:   " << lost << "\n";
+    std::cout << "Duplicates:      " << duplicate_count << "\n";
+    std::cout << "p50 RTT:         " << percentile(0.50) << " ns\n";
+    std::cout << "p99 RTT:         " << percentile(0.99) << " ns\n";
+    std::cout << "Elapsed:         " << elapsed_seconds << " s\n";
+    std::cout << "Echo rate:       " << echo_rate << " samples/s\n";
 
     ::close(sockfd);
     return 0;
